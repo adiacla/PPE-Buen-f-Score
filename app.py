@@ -19,7 +19,9 @@ from PIL import Image
 from streamlit_webrtc import RTCConfiguration, VideoProcessorBase, webrtc_streamer
 from ultralytics import YOLO
 
-MODEL_PATH = Path(__file__).parent / "best.pt"
+BASE_DIR = Path(__file__).parent
+MODEL_PATH = BASE_DIR / "best.pt"
+EQUIPO_PATH = BASE_DIR / "equipo.webp"
 
 # --- Parámetros para no saturar CPU ni memoria (Streamlit Cloud gratuito) ---
 MAX_IMG_SIDE = 1280      # lado máximo de imágenes subidas o tomadas con cámara
@@ -38,6 +40,51 @@ CLASS_COLORS = {
     "person": (200, 200, 200),
     "vest": (0, 100, 255),
 }
+
+CSS = """
+<style>
+    .block-container { padding-top: 1.5rem; max-width: 1200px; }
+    .hero {
+        background: linear-gradient(135deg, #0b3d62 0%, #1b998b 100%);
+        padding: 1.8rem 2.2rem;
+        border-radius: 18px;
+        color: #ffffff;
+        margin-bottom: 1.2rem;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.15);
+    }
+    .hero h1 { margin: 0; font-size: 2.1rem; color: #ffffff; }
+    .hero p { margin: 0.5rem 0 0 0; opacity: 0.92; font-size: 1.02rem; }
+    .badge {
+        display: inline-block;
+        background: rgba(255, 255, 255, 0.18);
+        padding: 0.2rem 0.7rem;
+        border-radius: 999px;
+        font-size: 0.8rem;
+        margin: 0.6rem 0.3rem 0 0;
+    }
+    .section-title {
+        font-weight: 700;
+        font-size: 1.15rem;
+        border-left: 4px solid #1b998b;
+        padding-left: 0.6rem;
+        margin: 1rem 0 0.6rem 0;
+    }
+    .footer {
+        text-align: center;
+        color: #888;
+        padding: 12px 0 4px 0;
+        font-size: 0.92em;
+        line-height: 1.6;
+    }
+    .footer b { color: #1b998b; }
+    div[data-testid="stMetric"] {
+        background: #f5f8fa;
+        border: 1px solid #e3eaf0;
+        border-radius: 12px;
+        padding: 0.8rem 1rem;
+    }
+</style>
+"""
 
 
 @st.cache_resource(show_spinner="Cargando modelo YOLOv8...")
@@ -111,12 +158,61 @@ def run_detection(model: YOLO, image_bgr: np.ndarray, conf: float, iou: float,
     return annotated_bgr, df
 
 
-st.set_page_config(page_title="Detector PPE", page_icon="🦺", layout="wide")
+def show_results(pil_img: Image.Image, annotated_rgb: np.ndarray, df: pd.DataFrame,
+                 side_by_side: bool = True):
+    """Muestra imagen original, anotada, métricas y tablas con un diseño uniforme."""
+    total = len(df)
+    clases_distintas = df["clase"].nunique() if not df.empty else 0
+    confianza_media = df["confianza"].mean() if not df.empty else 0.0
 
-st.title("Detector de PPE -Equipo de Protección personal ")
-st.caption(
-    "Detecta equipo de protección personal: botas, orejeras, gafas, guantes, casco, persona, chaleco."
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Detecciones", total)
+    m2.metric("Clases distintas", clases_distintas)
+    m3.metric("Confianza media", f"{confianza_media:.2f}")
+
+    if side_by_side:
+        col1, col2 = st.columns(2)
+        with col1:
+            st.markdown('<div class="section-title">Original</div>', unsafe_allow_html=True)
+            st.image(pil_img, use_container_width=True)
+        with col2:
+            st.markdown('<div class="section-title">Detecciones</div>', unsafe_allow_html=True)
+            st.image(annotated_rgb, use_container_width=True)
+    else:
+        st.markdown('<div class="section-title">Detecciones</div>', unsafe_allow_html=True)
+        st.image(annotated_rgb, use_container_width=True)
+
+    if df.empty:
+        st.info("No se detectaron objetos. Prueba bajando la confianza en la barra lateral.")
+        return
+
+    st.markdown('<div class="section-title">Resumen por clase</div>', unsafe_allow_html=True)
+    counts = df["clase"].value_counts().rename_axis("clase").reset_index(name="total")
+    st.dataframe(counts, use_container_width=True, hide_index=True)
+
+    with st.expander("Ver detalle de cada detección"):
+        st.dataframe(df, use_container_width=True, hide_index=True)
+
+
+st.set_page_config(page_title="Detector PPE", page_icon="🦺", layout="wide")
+st.markdown(CSS, unsafe_allow_html=True)
+
+st.markdown(
+    """
+    <div class="hero">
+        <h1>🦺 Detector de PPE con YOLOv8</h1>
+        <p>Detecta equipo de protección personal en tiempo real o sobre imágenes:
+        botas, orejeras, gafas, guantes, casco, persona y chaleco.</p>
+        <span class="badge">7 clases</span>
+        <span class="badge">YOLOv8</span>
+        <span class="badge">Imagen · Foto · Webcam</span>
+    </div>
+    """,
+    unsafe_allow_html=True,
 )
+
+if EQUIPO_PATH.exists():
+    st.image(str(EQUIPO_PATH), use_container_width=True)
 
 with st.sidebar:
     st.header("⚙️ Configuración")
@@ -139,7 +235,7 @@ if not MODEL_PATH.exists():
 
 model = load_model(str(MODEL_PATH))
 
-with st.expander("Clases que reconoce el modelo"):
+with st.expander("📋 Clases que reconoce el modelo"):
     st.write(", ".join(sorted(model.names.values())))
 
 tab_img, tab_snap, tab_live = st.tabs(["📷 Imagen", "📸 Foto de cámara", "🎥 Webcam en vivo"])
@@ -149,40 +245,16 @@ with tab_img:
     if uploaded is not None:
         pil_img = limit_size(Image.open(uploaded).convert("RGB"))
         img_bgr = np.ascontiguousarray(np.array(pil_img)[:, :, ::-1])
-
         annotated_bgr, df = run_detection(model, img_bgr, conf_thr, iou_thr)
-        annotated_rgb = annotated_bgr[:, :, ::-1]
-
-        col1, col2 = st.columns(2)
-        with col1:
-            st.subheader("Original")
-            st.image(pil_img, use_container_width=True)
-        with col2:
-            st.subheader(f"Detecciones ({len(df)})")
-            st.image(annotated_rgb, use_container_width=True)
-
-        if not df.empty:
-            st.subheader("Resumen")
-            counts = df["clase"].value_counts().rename_axis("clase").reset_index(name="total")
-            st.dataframe(counts, use_container_width=True, hide_index=True)
-            st.subheader("Detalle")
-            st.dataframe(df, use_container_width=True, hide_index=True)
-        else:
-            st.info("No se detectaron objetos. Prueba bajando la confianza en la barra lateral.")
+        show_results(pil_img, annotated_bgr[:, :, ::-1], df, side_by_side=True)
 
 with tab_snap:
     snap = st.camera_input("Toma una foto con tu cámara")
     if snap is not None:
         pil_img = limit_size(Image.open(snap).convert("RGB"))
         img_bgr = np.ascontiguousarray(np.array(pil_img)[:, :, ::-1])
-
         annotated_bgr, df = run_detection(model, img_bgr, conf_thr, iou_thr)
-        annotated_rgb = annotated_bgr[:, :, ::-1]
-
-        st.subheader(f"Detecciones ({len(df)})")
-        st.image(annotated_rgb, use_container_width=True)
-        if not df.empty:
-            st.dataframe(df, use_container_width=True, hide_index=True)
+        show_results(pil_img, annotated_bgr[:, :, ::-1], df, side_by_side=False)
 
 
 class YOLOVideoProcessor(VideoProcessorBase):
@@ -252,8 +324,9 @@ with tab_live:
 
 st.divider()
 st.markdown(
-    "<div style='text-align: center; color: #888; padding: 10px 0; font-size: 0.9em;'>"
-    "Autora: <b>Leydy Macareo</b> — UNAB 2026"
+    "<div class='footer'>"
+    "Autora: <b>Leydy Macareo</b><br>"
+    "<b>Smart Regions Center</b>"
     "</div>",
     unsafe_allow_html=True,
 )
