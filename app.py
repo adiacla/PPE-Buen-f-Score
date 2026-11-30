@@ -14,11 +14,20 @@ import av
 import numpy as np
 import pandas as pd
 import streamlit as st
+import torch
 from PIL import Image
 from streamlit_webrtc import RTCConfiguration, VideoProcessorBase, webrtc_streamer
 from ultralytics import YOLO
 
 MODEL_PATH = Path(__file__).parent / "best.pt"
+
+# --- Parámetros para no agotar la memoria del servidor (Streamlit Cloud ~1 GB) ---
+MAX_IMG_SIDE = 1280      # lado máximo de imágenes subidas o tomadas con cámara
+IMGSZ_IMAGE = 640        # resolución de inferencia para imágenes
+IMGSZ_LIVE = 320         # resolución de inferencia para webcam en vivo
+LIVE_SKIP = 3            # en webcam, ejecutar YOLO solo cada N frames
+
+torch.set_num_threads(2)
 
 CLASS_COLORS = {
     "boots": (255, 128, 0),
@@ -67,6 +76,15 @@ def get_ice_servers():
         return stun_only
 
 
+def limit_size(pil_img: Image.Image, max_side: int = MAX_IMG_SIDE) -> Image.Image:
+    """Reduce la imagen si su lado mayor supera max_side (ahorra memoria)."""
+    w, h = pil_img.size
+    scale = max_side / max(w, h)
+    if scale < 1:
+        pil_img = pil_img.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+    return pil_img
+
+
 def detections_to_dataframe(result, class_names) -> pd.DataFrame:
     boxes = result.boxes
     if boxes is None or len(boxes) == 0:
@@ -84,8 +102,9 @@ def detections_to_dataframe(result, class_names) -> pd.DataFrame:
     return pd.DataFrame(rows).sort_values("confianza", ascending=False).reset_index(drop=True)
 
 
-def run_detection(model: YOLO, image_bgr: np.ndarray, conf: float, iou: float):
-    results = model.predict(image_bgr, conf=conf, iou=iou, verbose=False)
+def run_detection(model: YOLO, image_bgr: np.ndarray, conf: float, iou: float,
+                  imgsz: int = IMGSZ_IMAGE):
+    results = model.predict(image_bgr, conf=conf, iou=iou, imgsz=imgsz, verbose=False)
     result = results[0]
     annotated_bgr = result.plot()
     df = detections_to_dataframe(result, model.names)
@@ -128,7 +147,7 @@ tab_img, tab_snap, tab_live = st.tabs(["📷 Imagen", "📸 Foto de cámara", "�
 with tab_img:
     uploaded = st.file_uploader("Sube una imagen", type=["jpg", "jpeg", "png", "bmp", "webp"])
     if uploaded is not None:
-        pil_img = Image.open(uploaded).convert("RGB")
+        pil_img = limit_size(Image.open(uploaded).convert("RGB"))
         img_bgr = np.ascontiguousarray(np.array(pil_img)[:, :, ::-1])
 
         annotated_bgr, df = run_detection(model, img_bgr, conf_thr, iou_thr)
@@ -154,7 +173,7 @@ with tab_img:
 with tab_snap:
     snap = st.camera_input("Toma una foto con tu cámara")
     if snap is not None:
-        pil_img = Image.open(snap).convert("RGB")
+        pil_img = limit_size(Image.open(snap).convert("RGB"))
         img_bgr = np.ascontiguousarray(np.array(pil_img)[:, :, ::-1])
 
         annotated_bgr, df = run_detection(model, img_bgr, conf_thr, iou_thr)
@@ -171,12 +190,32 @@ class YOLOVideoProcessor(VideoProcessorBase):
         self.model: YOLO | None = None
         self.conf = 0.25
         self.iou = 0.45
+        self._frame_idx = 0
+        self._last_annotated: np.ndarray | None = None
 
     def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
         img = frame.to_ndarray(format="bgr24")
+
         if self.model is not None:
-            results = self.model.predict(img, conf=self.conf, iou=self.iou, verbose=False)
-            img = results[0].plot()
+            self._frame_idx += 1
+            # Solo inferir cada LIVE_SKIP frames para no saturar CPU/RAM
+            if self._last_annotated is None or self._frame_idx % LIVE_SKIP == 0:
+                try:
+                    results = self.model.predict(
+                        img,
+                        conf=self.conf,
+                        iou=self.iou,
+                        imgsz=IMGSZ_LIVE,
+                        verbose=False,
+                    )
+                    self._last_annotated = results[0].plot()
+                except Exception:
+                    self._last_annotated = None
+
+            # Reutilizar la última anotación si tiene el mismo tamaño que el frame
+            if self._last_annotated is not None and self._last_annotated.shape == img.shape:
+                img = self._last_annotated
+
         return av.VideoFrame.from_ndarray(img, format="bgr24")
 
 
@@ -194,8 +233,11 @@ with tab_live:
         key="ppe-live",
         video_processor_factory=YOLOVideoProcessor,
         rtc_configuration=RTCConfiguration({"iceServers": get_ice_servers()}),
-        media_stream_constraints={"video": True, "audio": False},
-        async_processing=True,
+        media_stream_constraints={
+            "video": {"width": 640, "height": 480},
+            "audio": False,
+        },
+        async_processing=False,  # evita acumular frames en memoria
     )
 
     if ctx.video_processor is not None:
