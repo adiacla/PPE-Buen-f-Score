@@ -5,7 +5,7 @@ Detecta 7 clases: boots, earmuffs, glasses, gloves, helmet, person, vest.
 Modos disponibles:
 - Imagen: subir un archivo JPG/PNG.
 - Foto: tomar una foto con la cámara.
-- Webcam en vivo: stream continuo con detección en tiempo real.
+- Webcam en vivo: stream continuo con detección bajo demanda.
 """
 
 from pathlib import Path
@@ -21,11 +21,11 @@ from ultralytics import YOLO
 
 MODEL_PATH = Path(__file__).parent / "best.pt"
 
-# --- Parámetros para no agotar la memoria del servidor (Streamlit Cloud ~1 GB) ---
+# --- Parámetros para no saturar CPU ni memoria (Streamlit Cloud gratuito) ---
 MAX_IMG_SIDE = 1280      # lado máximo de imágenes subidas o tomadas con cámara
 IMGSZ_IMAGE = 640        # resolución de inferencia para imágenes
 IMGSZ_LIVE = 320         # resolución de inferencia para webcam en vivo
-LIVE_SKIP = 3            # en webcam, ejecutar YOLO solo cada N frames
+LIVE_SKIP = 5            # en webcam, ejecutar YOLO solo cada N frames
 
 torch.set_num_threads(2)
 
@@ -113,7 +113,7 @@ def run_detection(model: YOLO, image_bgr: np.ndarray, conf: float, iou: float,
 
 st.set_page_config(page_title="Detector PPE", page_icon="🦺", layout="wide")
 
-st.title("🦺 Detector de PPE con YOLOv8")
+st.title("Detector de PPE -Equipo de Protección personal ")
 st.caption(
     "Detecta equipo de protección personal: botas, orejeras, gafas, guantes, casco, persona, chaleco."
 )
@@ -190,15 +190,16 @@ class YOLOVideoProcessor(VideoProcessorBase):
         self.model: YOLO | None = None
         self.conf = 0.25
         self.iou = 0.45
+        self.enabled = False      # por defecto no infiere (ahorra CPU)
         self._frame_idx = 0
         self._last_annotated: np.ndarray | None = None
 
     def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
         img = frame.to_ndarray(format="bgr24")
 
-        if self.model is not None:
+        if self.enabled and self.model is not None:
             self._frame_idx += 1
-            # Solo inferir cada LIVE_SKIP frames para no saturar CPU/RAM
+            # Solo inferir cada LIVE_SKIP frames
             if self._last_annotated is None or self._frame_idx % LIVE_SKIP == 0:
                 try:
                     results = self.model.predict(
@@ -221,13 +222,15 @@ class YOLOVideoProcessor(VideoProcessorBase):
 
 with tab_live:
     st.markdown(
-        "Activa la cámara para ver la detección en tiempo real. "
+        "Activa la cámara y luego el interruptor de detección. "
         "Ajusta la confianza y el IoU desde la barra lateral mientras el stream esté activo."
     )
     st.caption(
         "ℹ️ Si el stream no conecta en el despliegue público, probablemente falta un "
         "servidor TURN. Funciona siempre al correr local. Ver README para configurar TURN."
     )
+
+    detectar = st.toggle("Activar detección", value=False)
 
     ctx = webrtc_streamer(
         key="ppe-live",
@@ -244,6 +247,7 @@ with tab_live:
         ctx.video_processor.model = model
         ctx.video_processor.conf = conf_thr
         ctx.video_processor.iou = iou_thr
+        ctx.video_processor.enabled = detectar
 
 
 st.divider()
